@@ -1,0 +1,167 @@
+<#
+.SYNOPSIS
+    Exports an inventory of every file and folder in a SharePoint Online document library to CSV.
+
+.DESCRIPTION
+    Pulls all items using paged queries, so libraries over the 5,000-item list view
+    threshold work. Default columns:
+      ItemId, Name, Type, Extension, Path, Url, PathLength, SizeMB,
+      TotalSizeWithVersionsMB, Version, CreatedUTC, CreatedBy, ModifiedUTC,
+      ModifiedBy, CheckedOutTo
+
+    -IncludeAllFields also exports every visible, editable custom column
+    (metadata, choice, lookup, managed metadata, person, etc.).
+
+    Requires PowerShell 7.2+, PnP.PowerShell 2.x+, and your own Entra ID app registration.
+
+.EXAMPLE
+    .\Export-LibraryInventory.ps1 -SiteUrl https://contoso.sharepoint.com/sites/HR -ClientId <app-id> -Library "Documents"
+
+.EXAMPLE
+    .\Export-LibraryInventory.ps1 -SiteUrl https://contoso.sharepoint.com/sites/HR -ClientId <app-id> -Library "Policies" -IncludeAllFields -FilesOnly
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string] $SiteUrl,
+    [Parameter(Mandatory)] [string] $ClientId,
+    [Parameter(Mandatory)] [string] $Library,          # display name, URL segment, or GUID
+    [switch] $IncludeAllFields,
+    [switch] $FilesOnly,
+    [ValidateRange(1, 5000)] [int] $PageSize = 2000,
+    [string] $OutputPath
+)
+
+$ErrorActionPreference = 'Stop'
+
+# --- Helpers -------------------------------------------------------------
+function Convert-FieldValue {
+    param($Value)
+
+    if ($null -eq $Value) { return '' }
+
+    switch ($Value.GetType().Name) {
+        'FieldUserValue'              { if ($Value.Email) { return $Value.Email } else { return $Value.LookupValue } }
+        'FieldLookupValue'            { return $Value.LookupValue }
+        'TaxonomyFieldValue'          { return $Value.Label }
+        'FieldUrlValue'               { return $Value.Url }
+        'DateTime'                    { return $Value.ToString('yyyy-MM-dd HH:mm:ss') }
+        'String'                      { return $Value }
+    }
+
+    # Multi-value fields (multi-person, multi-lookup, multi-choice, multi-taxonomy)
+    if ($Value -is [System.Collections.IEnumerable]) {
+        return (@($Value | ForEach-Object { Convert-FieldValue $_ }) -join '; ')
+    }
+
+    return $Value.ToString()
+}
+
+function Get-SizeMB {
+    param($Bytes)
+    if ($null -eq $Bytes -or "$Bytes" -eq '') { return $null }
+    return [math]::Round(([double]"$Bytes") / 1MB, 3)
+}
+
+# --- Connect & validate --------------------------------------------------
+Connect-PnPOnline -Url $SiteUrl -ClientId $ClientId -Interactive
+
+$list = Get-PnPList -Identity $Library
+if (-not $list) { throw "Library '$Library' not found on $SiteUrl." }
+if ($list.BaseTemplate -ne 101) {
+    Write-Warning "'$($list.Title)' is not a standard document library (BaseTemplate $($list.BaseTemplate)). Continuing anyway."
+}
+
+if (-not $OutputPath) {
+    $safeName   = ($list.Title -replace '[^\w\-]', '_')
+    $OutputPath = ".\LibraryInventory_${safeName}_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+}
+
+$authority = ([Uri]$SiteUrl).GetLeftPart([UriPartial]::Authority)
+
+# --- Decide which fields to request --------------------------------------
+$baseFields = @(
+    'FileLeafRef', 'FileRef', 'FSObjType', 'File_x0020_Type', 'File_x0020_Size',
+    'SMTotalSize', '_UIVersionString', 'Created', 'Author', 'Modified', 'Editor', 'CheckoutUser'
+)
+
+$customFields = @()
+if ($IncludeAllFields) {
+    $customFields = @(Get-PnPField -List $list | Where-Object {
+        -not $_.Hidden -and
+        -not $_.ReadOnlyField -and
+        $_.FieldTypeKind -notin @('Computed', 'File') -and
+        $_.InternalName -notin $baseFields -and
+        $_.InternalName -ne 'ContentType'
+    })
+    Write-Host "Including $($customFields.Count) custom column(s): $(($customFields.Title) -join ', ')"
+}
+
+$fieldsToLoad = $baseFields + @($customFields.InternalName)
+
+# --- Pull items ----------------------------------------------------------
+Write-Host "Reading '$($list.Title)' (~$($list.ItemCount) items) in pages of $PageSize ..."
+$items = Get-PnPListItem -List $list -PageSize $PageSize -Fields $fieldsToLoad
+
+# --- Shape rows ----------------------------------------------------------
+$rows = [System.Collections.Generic.List[object]]::new()
+$i = 0
+
+foreach ($item in $items) {
+    $i++
+    if ($i % 500 -eq 0) {
+        Write-Progress -Activity 'Building export' -Status "$i of $($items.Count)" -PercentComplete (($i / $items.Count) * 100)
+    }
+
+    $fv       = $item.FieldValues
+    $isFolder = ("$($fv['FSObjType'])" -eq '1')
+    if ($FilesOnly -and $isFolder) { continue }
+
+    # SMTotalSize comes back as a lookup whose LookupId is the byte count (includes version history).
+    $totalBytes = if ($fv['SMTotalSize'] -is [Microsoft.SharePoint.Client.FieldLookupValue]) { $fv['SMTotalSize'].LookupId } else { $fv['SMTotalSize'] }
+
+    $row = [ordered]@{
+        ItemId                  = $item.Id
+        Name                    = $fv['FileLeafRef']
+        Type                    = if ($isFolder) { 'Folder' } else { 'File' }
+        Extension               = $fv['File_x0020_Type']
+        Path                    = $fv['FileRef']
+        Url                     = $authority + $fv['FileRef']
+        PathLength              = "$($fv['FileRef'])".Length
+        SizeMB                  = if ($isFolder) { $null } else { Get-SizeMB $fv['File_x0020_Size'] }
+        TotalSizeWithVersionsMB = if ($isFolder) { $null } else { Get-SizeMB $totalBytes }
+        Version                 = $fv['_UIVersionString']
+        CreatedUTC              = Convert-FieldValue $fv['Created']
+        CreatedBy               = Convert-FieldValue $fv['Author']
+        ModifiedUTC             = Convert-FieldValue $fv['Modified']
+        ModifiedBy              = Convert-FieldValue $fv['Editor']
+        CheckedOutTo            = Convert-FieldValue $fv['CheckoutUser']
+    }
+
+    foreach ($f in $customFields) {
+        $col = if ($row.Contains($f.Title)) { $f.InternalName } else { $f.Title }
+        $row[$col] = Convert-FieldValue $fv[$f.InternalName]
+    }
+
+    $rows.Add([pscustomobject]$row)
+}
+Write-Progress -Activity 'Building export' -Completed
+
+# --- Export & summary ----------------------------------------------------
+# utf8BOM so Excel renders non-English file names correctly.
+$rows | Export-Csv -Path $OutputPath -NoTypeInformation -Encoding utf8BOM
+
+$files   = @($rows | Where-Object Type -eq 'File')
+$folders = @($rows | Where-Object Type -eq 'Folder')
+$sizeMB  = [math]::Round((($files | Measure-Object -Property SizeMB -Sum).Sum), 2)
+$totalMB = [math]::Round((($files | Measure-Object -Property TotalSizeWithVersionsMB -Sum).Sum), 2)
+$longPaths = @($rows | Where-Object PathLength -gt 300).Count
+
+Write-Host ''
+Write-Host "Exported $($rows.Count) row(s) -> $OutputPath"
+Write-Host "  Files: $($files.Count)  |  Folders: $($folders.Count)"
+Write-Host "  Current-version size: $sizeMB MB  |  Including version history: $totalMB MB"
+if ($longPaths -gt 0) {
+    Write-Warning "$longPaths item(s) have paths over 300 characters (SharePoint's limit is 400). Check these before any migration or sync."
+}
+
+Disconnect-PnPOnline
