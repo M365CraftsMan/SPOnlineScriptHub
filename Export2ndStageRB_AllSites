@@ -1,0 +1,234 @@
+#Requires -Version 7.4
+#Requires -Modules PnP.PowerShell
+
+<#
+.SYNOPSIS
+    Exports second-stage recycle bin items from every SharePoint Online site to CSV.
+
+.DESCRIPTION
+    - Enumerates all tenant sites via the SPO admin centre (OneDrive optional).
+    - Connects to each site and reads the second-stage (site collection) recycle bin.
+    - Writes rows to CSV as it goes (a crash mid-run keeps what was already exported).
+    - Writes a per-site summary CSV and an errors CSV.
+
+    Output files (in -OutputFolder):
+      SecondStageRecycleBin_<timestamp>.csv   - one row per recycle bin item
+      SecondStageSummary_<timestamp>.csv      - item count / size per site
+      SecondStageErrors_<timestamp>.csv       - sites that failed and why
+
+.EXAMPLE
+    # Interactive sign-in (DEFAULT) - browser login once, token reused for every site.
+    # Succeeds only on sites where the signed-in account is Site Collection Admin.
+    .\Export-SecondStageRecycleBin.ps1 -TenantName contoso -ClientId 00000000-0000-0000-0000-000000000000
+
+.EXAMPLE
+    # Test on a few sites first
+    .\Export-SecondStageRecycleBin.ps1 -TenantName contoso -ClientId <guid> -MaxSites 5
+
+.EXAMPLE
+    # Optional: app-only with a .pfx file
+    .\Export-SecondStageRecycleBin.ps1 -TenantName contoso -ClientId <guid> `
+        -CertificatePath C:\certs\pnp.pfx -CertificatePassword (Read-Host -AsSecureString "PFX password")
+
+.EXAMPLE
+    # Optional: app-only with a cert in CurrentUser\My (Windows only)
+    .\Export-SecondStageRecycleBin.ps1 -TenantName contoso -ClientId <guid> -Thumbprint <thumbprint>
+#>
+
+[CmdletBinding(DefaultParameterSetName = 'Interactive')]
+param(
+    # 'contoso' from contoso.sharepoint.com
+    [Parameter(Mandatory)]
+    [string] $TenantName,
+
+    # Entra ID app registration (Client) ID
+    [Parameter(Mandatory)]
+    [string] $ClientId,
+
+    # Tenant domain or tenant ID GUID. Override if onmicrosoft name differs from SharePoint name.
+    [string] $Tenant = "$TenantName.onmicrosoft.com",
+
+    [Parameter(Mandatory, ParameterSetName = 'CertFile')]
+    [string] $CertificatePath,
+
+    [Parameter(ParameterSetName = 'CertFile')]
+    [securestring] $CertificatePassword,
+
+    [Parameter(Mandatory, ParameterSetName = 'Thumbprint')]
+    [string] $Thumbprint,
+
+    # Default auth mode; the switch is optional (kept for explicitness).
+    [Parameter(ParameterSetName = 'Interactive')]
+    [switch] $Interactive,
+
+    [switch] $IncludeOneDrive,
+
+    # 0 = all sites. Use a small number for a dry run.
+    [int] $MaxSites = 0,
+
+    [string] $OutputFolder = (Join-Path $PWD 'RecycleBinExport')
+)
+
+$ErrorActionPreference = 'Stop'
+$authMode  = $PSCmdlet.ParameterSetName
+$stamp     = Get-Date -Format 'yyyyMMdd_HHmmss'
+$adminUrl  = "https://$TenantName-admin.sharepoint.com"
+
+# Second-stage items are purged ~93 days after ORIGINAL deletion (DeletedDate), not after hitting stage 2.
+$retentionDays = 93
+
+New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+$itemsCsv   = Join-Path $OutputFolder "SecondStageRecycleBin_$stamp.csv"
+$summaryCsv = Join-Path $OutputFolder "SecondStageSummary_$stamp.csv"
+$errorsCsv  = Join-Path $OutputFolder "SecondStageErrors_$stamp.csv"
+
+function Connect-Site {
+    param([Parameter(Mandatory)][string] $Url)
+
+    $p = @{
+        Url              = $Url
+        ClientId         = $ClientId
+        ReturnConnection = $true
+        ErrorAction      = 'Stop'
+        WarningAction    = 'SilentlyContinue'
+    }
+    switch ($authMode) {
+        'CertFile' {
+            $p.Tenant          = $Tenant
+            $p.CertificatePath = $CertificatePath
+            if ($CertificatePassword) { $p.CertificatePassword = $CertificatePassword }
+        }
+        'Thumbprint'  { $p.Tenant = $Tenant; $p.Thumbprint = $Thumbprint }
+        'Interactive' { $p.Interactive = $true }
+    }
+    Connect-PnPOnline @p
+}
+
+# ---- Enumerate sites -------------------------------------------------------
+Write-Host "Connecting to $adminUrl ($authMode)..." -ForegroundColor Cyan
+$adminConn = Connect-Site -Url $adminUrl
+
+Write-Host "Fetching site list..." -ForegroundColor Cyan
+$sites = Get-PnPTenantSite -Connection $adminConn -IncludeOneDriveSites:$IncludeOneDrive |
+    Where-Object {
+        $_.Template -notlike 'RedirectSite*' -and   # rename/redirect stubs - no content
+        $_.LockState -ne 'NoAccess'                 # locked sites will just error
+    } |
+    Sort-Object Url
+
+if ($MaxSites -gt 0) { $sites = $sites | Select-Object -First $MaxSites }
+
+$total = @($sites).Count
+Write-Host "Sites to scan: $total" -ForegroundColor Cyan
+if ($total -eq 0) { Write-Warning 'No sites returned. Check permissions.'; return }
+
+# Interactive mode: bail early if the first few sites all deny access - saves scanning
+# thousands of sites only to find you aren't Site Collection Admin on them.
+$accessDeniedStreak = 0
+$accessDeniedLimit  = 5
+
+# ---- Scan each site --------------------------------------------------------
+$i = 0
+$grandItems = 0
+$grandBytes = [long]0
+$failed = 0
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+foreach ($site in $sites) {
+    $i++
+    Write-Progress -Activity 'Scanning second-stage recycle bins' `
+        -Status "[$i/$total] $($site.Url)" -PercentComplete (($i / $total) * 100)
+
+    try {
+        $conn  = Connect-Site -Url $site.Url
+        $items = @(Get-PnPRecycleBinItem -SecondStage -Connection $conn -ErrorAction Stop)
+
+        $siteBytes = [long]0
+        if ($items.Count -gt 0) {
+            $rows = foreach ($it in $items) {
+                $siteBytes += [long]$it.Size
+                [pscustomobject]@{
+                    SiteUrl               = $site.Url
+                    SiteTitle             = $site.Title
+                    ItemTitle             = $it.Title
+                    LeafName              = $it.LeafName
+                    DirName               = $it.DirName
+                    ItemType              = $it.ItemType
+                    ItemState             = $it.ItemState
+                    SizeBytes             = $it.Size
+                    SizeMB                = [math]::Round($it.Size / 1MB, 3)
+                    DeletedDateUtc        = $it.DeletedDate.ToString('yyyy-MM-dd HH:mm:ss')
+                    EstimatedPurgeDateUtc = $it.DeletedDate.AddDays($retentionDays).ToString('yyyy-MM-dd')
+                    DeletedByName         = $it.DeletedByName
+                    DeletedByEmail        = $it.DeletedByEmail
+                    AuthorName            = $it.AuthorName
+                    AuthorEmail           = $it.AuthorEmail
+                    ItemId                = $it.Id
+                }
+            }
+            $rows | Export-Csv -Path $itemsCsv -Append -NoTypeInformation -Encoding utf8BOM
+        }
+
+        $accessDeniedStreak = 0
+        $grandItems += $items.Count
+        $grandBytes += $siteBytes
+
+        [pscustomobject]@{
+            SiteUrl   = $site.Url
+            SiteTitle = $site.Title
+            Template  = $site.Template
+            ItemCount = $items.Count
+            TotalMB   = [math]::Round($siteBytes / 1MB, 2)
+            Status    = 'OK'
+        } | Export-Csv -Path $summaryCsv -Append -NoTypeInformation -Encoding utf8BOM
+
+        if ($items.Count -gt 0) {
+            Write-Host ("[{0}/{1}] {2} -> {3} items ({4} MB)" -f $i, $total, $site.Url, $items.Count, [math]::Round($siteBytes / 1MB, 2))
+        }
+        else {
+            Write-Verbose "[$i/$total] $($site.Url) -> empty"
+        }
+    }
+    catch {
+        $failed++
+        $msg = $_.Exception.Message
+        Write-Warning "[$i/$total] $($site.Url) -> $msg"
+
+        [pscustomobject]@{
+            SiteUrl = $site.Url
+            Error   = $msg
+        } | Export-Csv -Path $errorsCsv -Append -NoTypeInformation -Encoding utf8BOM
+
+        [pscustomobject]@{
+            SiteUrl   = $site.Url
+            SiteTitle = $site.Title
+            Template  = $site.Template
+            ItemCount = $null
+            TotalMB   = $null
+            Status    = 'FAILED'
+        } | Export-Csv -Path $summaryCsv -Append -NoTypeInformation -Encoding utf8BOM
+
+        if ($authMode -eq 'Interactive' -and $msg -match 'Access (is )?denied|401|403|Unauthorized') {
+            $accessDeniedStreak++
+            if ($i -eq $accessDeniedStreak -and $accessDeniedStreak -ge $accessDeniedLimit) {
+                Write-Warning (("First {0} sites all denied access. The signed-in account is likely not Site Collection Admin " +
+                                "(SharePoint Admin role alone is not enough). Stopping. See {1}") -f $accessDeniedLimit, $errorsCsv)
+                break
+            }
+        }
+    }
+}
+
+Write-Progress -Activity 'Scanning second-stage recycle bins' -Completed
+$sw.Stop()
+
+# ---- Wrap up ---------------------------------------------------------------
+Write-Host ''
+Write-Host '===== Done =====' -ForegroundColor Green
+Write-Host ("Sites scanned : {0}  (failed: {1})" -f $total, $failed)
+Write-Host ("Items found   : {0}" -f $grandItems)
+Write-Host ("Total size    : {0} GB" -f [math]::Round($grandBytes / 1GB, 2))
+Write-Host ("Elapsed       : {0:hh\:mm\:ss}" -f $sw.Elapsed)
+if ($grandItems -gt 0) { Write-Host "Items CSV     : $itemsCsv" }
+Write-Host "Summary CSV   : $summaryCsv"
+if ($failed -gt 0)     { Write-Host "Errors CSV    : $errorsCsv" -ForegroundColor Yellow }
