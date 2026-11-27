@@ -1,0 +1,325 @@
+#Requires -Modules ExchangeOnlineManagement
+<#
+.SYNOPSIS
+    Reports every email-forwarding path in an Exchange Online tenant.
+
+.DESCRIPTION
+    Covers the three places forwarding can be configured:
+      1. Mailbox-level forwarding   - ForwardingSmtpAddress (user/OWA-set) and ForwardingAddress (admin-set)
+      2. Inbox rules                - ForwardTo / ForwardAsAttachmentTo / RedirectTo (incl. hidden rules)
+      3. Transport (mail flow) rules - RedirectMessageTo / BlindCopyTo / AddToRecipients / CopyTo
+
+    Plus the org-level controls that decide whether external forwarding actually leaves the tenant:
+      - Outbound spam filter policy  AutoForwardingMode
+      - Remote domains               AutoForwardEnabled
+
+    Every target is classified Internal / External / Unknown against the tenant's accepted domains.
+
+    Output (in -OutputFolder, prefixed with the tenant's default domain + timestamp):
+      *-Forwarding.csv    one row per forwarding target
+      *-OrgControls.csv   outbound spam policy + remote domain settings
+      *-Errors.csv        mailboxes whose inbox rules couldn't be read (only if any)
+
+.PARAMETER OutputFolder
+    Where the CSVs go. Default: .\ForwardingReport
+
+.PARAMETER Mailbox
+    Limit the scan to specific mailboxes (UPN / SMTP). Use this for a quick test run first.
+
+.PARAMETER SkipInboxRules
+    Skip the per-mailbox Get-InboxRule pass. That pass is the slow part (~0.5-1 s per mailbox).
+
+.PARAMETER AppId
+.PARAMETER CertificateThumbprint
+.PARAMETER Organization
+    App-only (certificate) auth for unattended / scheduled runs. All three are required together.
+    Organization = the tenant's *.onmicrosoft.com domain.
+
+.EXAMPLE
+    .\Get-EXOForwardingReport.ps1 -Mailbox jdoe@contoso.com
+    Test against one mailbox first.
+
+.EXAMPLE
+    .\Get-EXOForwardingReport.ps1
+    Full tenant scan, interactive sign-in (or reuses an existing EXO session).
+
+.EXAMPLE
+    .\Get-EXOForwardingReport.ps1 -AppId 00000000-0000-0000-0000-000000000000 -CertificateThumbprint ABC123... -Organization contoso.onmicrosoft.com
+    Unattended run with certificate-based app-only auth.
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputFolder = (Join-Path -Path $PWD -ChildPath 'ForwardingReport'),
+    [string[]]$Mailbox,
+    [switch]$SkipInboxRules,
+    [string]$AppId,
+    [string]$CertificateThumbprint,
+    [string]$Organization
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------- Connect
+$weConnected = $false
+if ($AppId) {
+    if (-not ($CertificateThumbprint -and $Organization)) {
+        throw 'App-only auth needs -AppId, -CertificateThumbprint and -Organization together.'
+    }
+    Connect-ExchangeOnline -AppId $AppId -CertificateThumbprint $CertificateThumbprint -Organization $Organization -ShowBanner:$false
+    $weConnected = $true
+}
+else {
+    $conn = Get-ConnectionInformation -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Connected' }
+    if (-not $conn) {
+        Connect-ExchangeOnline -ShowBanner:$false
+        $weConnected = $true
+    }
+}
+
+# Print which tenant we're in. In an MSP setup, an old session can still point at a different client.
+$acceptedDomainObjs = Get-AcceptedDomain
+$acceptedDomains    = @($acceptedDomainObjs | ForEach-Object { "$($_.DomainName)".ToLower() })
+$defaultDomain      = "$(($acceptedDomainObjs | Where-Object { $_.Default }).DomainName)"
+Write-Host "Tenant: $defaultDomain  ($($acceptedDomains.Count) accepted domains)" -ForegroundColor Cyan
+
+# ---------------------------------------------------------------- Helpers
+function Get-AddressScope {
+    param([string]$Address)
+    if ([string]::IsNullOrWhiteSpace($Address) -or $Address -notmatch '@') { return 'Unknown' }
+    $domain = $Address.Split('@')[-1].Trim().TrimEnd('>', ']').ToLower()
+    if ($acceptedDomains -contains $domain) { 'Internal' } else { 'External' }
+}
+
+# Inbox-rule recipients come back as e.g.
+#   "Jane Doe" [SMTP:jane@fabrikam.com]     -> external/internal by domain
+#   "Jane Doe" [EX:/o=ExchangeLabs/...]     -> internal (legacyExchangeDN)
+function ConvertFrom-RuleRecipient {
+    param([string]$Value)
+    if ($Value -match '\[SMTP:(?<a>[^\]]+)\]') {
+        return [pscustomobject]@{ Address = $Matches['a']; Scope = (Get-AddressScope $Matches['a']) }
+    }
+    if ($Value -match '\[EX:') {
+        return [pscustomobject]@{ Address = $Value; Scope = 'Internal' }
+    }
+    if ($Value -match '[^\s"<\[]+@[^\s">\]]+') {
+        return [pscustomobject]@{ Address = $Matches[0]; Scope = (Get-AddressScope $Matches[0]) }
+    }
+    [pscustomobject]@{ Address = $Value; Scope = 'Unknown' }
+}
+
+# ForwardingAddress / transport-rule targets are recipient objects. A MailContact or MailUser
+# there usually means external forwarding hidden behind an internal-looking object.
+$recipientCache = @{}
+function Resolve-ForwardingTarget {
+    param([string]$Identity)
+    if ([string]::IsNullOrWhiteSpace($Identity)) { return $null }
+    if ($recipientCache.ContainsKey($Identity)) { return $recipientCache[$Identity] }
+
+    $res = $null
+    try {
+        $r     = Get-Recipient -Identity $Identity -ErrorAction Stop
+        $rType = "$($r.RecipientTypeDetails)"
+        if ($rType -in 'MailContact', 'MailUser', 'GuestMailUser' -and $r.ExternalEmailAddress) {
+            $addr = "$($r.ExternalEmailAddress)" -replace '^smtp:', ''
+        }
+        else {
+            $addr = "$($r.PrimarySmtpAddress)"
+        }
+        $res = [pscustomobject]@{ Address = $addr; Scope = (Get-AddressScope $addr); Type = $rType }
+    }
+    catch {
+        # Plain SMTP address that isn't a recipient in this tenant (common in transport rules)
+        if ($Identity -match '@') {
+            $res = [pscustomobject]@{ Address = $Identity; Scope = (Get-AddressScope $Identity); Type = 'SmtpAddress' }
+        }
+        else {
+            $res = [pscustomobject]@{ Address = $Identity; Scope = 'Unknown'; Type = 'Unresolved' }
+        }
+    }
+    $recipientCache[$Identity] = $res
+    $res
+}
+
+function New-Row {
+    param($Mailbox, $DisplayName, $MailboxType, $Source, $RuleName, $RuleIdentity,
+          $Enabled, $Action, $Target, $TargetType, $Scope, $KeepsCopy, $Notes)
+    [pscustomobject]@{
+        Mailbox      = $Mailbox
+        DisplayName  = $DisplayName
+        MailboxType  = $MailboxType
+        Source       = $Source
+        RuleName     = $RuleName
+        RuleIdentity = $RuleIdentity
+        Enabled      = $Enabled
+        Action       = $Action
+        Target       = $Target
+        TargetType   = $TargetType
+        Scope        = $Scope
+        KeepsCopy    = $KeepsCopy
+        Notes        = $Notes
+    }
+}
+
+$results = [System.Collections.Generic.List[object]]::new()
+$errors  = [System.Collections.Generic.List[object]]::new()
+
+# ---------------------------------------------------------------- 1 + 2. Mailboxes and inbox rules
+$fwdProps = 'ForwardingAddress', 'ForwardingSmtpAddress', 'DeliverToMailboxAndForward'
+
+Write-Host 'Fetching mailboxes...' -ForegroundColor Cyan
+if ($Mailbox) {
+    $mailboxes = @(foreach ($m in $Mailbox) { Get-EXOMailbox -Identity $m -Properties $fwdProps })
+}
+else {
+    $mailboxes = @(Get-EXOMailbox -ResultSize Unlimited -Properties $fwdProps)
+}
+$total = $mailboxes.Count
+Write-Host "Mailboxes to scan: $total" -ForegroundColor Cyan
+
+$ruleActions = [ordered]@{
+    ForwardTo             = 'Forward'
+    ForwardAsAttachmentTo = 'ForwardAsAttachment'
+    RedirectTo            = 'Redirect'
+}
+
+$i = 0
+foreach ($mbx in $mailboxes) {
+    $i++
+    $smtp = "$($mbx.PrimarySmtpAddress)"
+    Write-Progress -Activity 'Scanning mailboxes' -Status "$i / $total  $smtp" -PercentComplete ([int]($i / [math]::Max($total, 1) * 100))
+
+    $common = @{
+        Mailbox     = $smtp
+        DisplayName = $mbx.DisplayName
+        MailboxType = "$($mbx.RecipientTypeDetails)"
+    }
+
+    # --- Mailbox-level forwarding
+    $bothSet = [bool]$mbx.ForwardingAddress -and [bool]$mbx.ForwardingSmtpAddress
+
+    if ($mbx.ForwardingSmtpAddress) {
+        $addr = "$($mbx.ForwardingSmtpAddress)" -replace '^smtp:', ''
+        $results.Add((New-Row @common -Source 'Mailbox: ForwardingSmtpAddress' -Enabled $true -Action 'Forward' `
+            -Target $addr -TargetType 'SmtpAddress' -Scope (Get-AddressScope $addr) `
+            -KeepsCopy $mbx.DeliverToMailboxAndForward `
+            -Notes ($(if ($bothSet) { 'ForwardingAddress is also set and takes precedence' } else { '' }))))
+    }
+
+    if ($mbx.ForwardingAddress) {
+        $t = Resolve-ForwardingTarget "$($mbx.ForwardingAddress)"
+        $results.Add((New-Row @common -Source 'Mailbox: ForwardingAddress' -Enabled $true -Action 'Forward' `
+            -Target $t.Address -TargetType $t.Type -Scope $t.Scope `
+            -KeepsCopy $mbx.DeliverToMailboxAndForward -Notes "Configured as: $($mbx.ForwardingAddress)"))
+    }
+
+    # --- Inbox rules
+    if (-not $SkipInboxRules) {
+        try {
+            $rules = @(Get-InboxRule -Mailbox $smtp -IncludeHidden -WarningAction SilentlyContinue -ErrorAction Stop)
+        }
+        catch {
+            $errors.Add([pscustomobject]@{ Mailbox = $smtp; Stage = 'Get-InboxRule'; Error = $_.Exception.Message })
+            continue
+        }
+
+        foreach ($rule in $rules) {
+            foreach ($prop in $ruleActions.Keys) {
+                foreach ($raw in @($rule.$prop)) {
+                    if (-not $raw) { continue }
+                    $p = ConvertFrom-RuleRecipient "$raw"
+                    $results.Add((New-Row @common -Source 'InboxRule' -RuleName $rule.Name -RuleIdentity "$($rule.Identity)" `
+                        -Enabled $rule.Enabled -Action $ruleActions[$prop] -Target $p.Address -TargetType 'RuleRecipient' `
+                        -Scope $p.Scope `
+                        -KeepsCopy ($(if ($rule.DeleteMessage) { 'No - rule also deletes the message' } else { $true })) `
+                        -Notes ($(if ($rule.StopProcessingRules) { 'StopProcessingRules=True' } else { '' }))))
+                }
+            }
+        }
+    }
+}
+Write-Progress -Activity 'Scanning mailboxes' -Completed
+
+# ---------------------------------------------------------------- 3. Transport rules
+Write-Host 'Checking transport rules...' -ForegroundColor Cyan
+foreach ($tr in @(Get-TransportRule -ResultSize Unlimited)) {
+    foreach ($prop in 'RedirectMessageTo', 'BlindCopyTo', 'AddToRecipients', 'CopyTo') {
+        foreach ($raw in @($tr.$prop)) {
+            if (-not $raw) { continue }
+            $t = Resolve-ForwardingTarget "$raw"
+            $results.Add((New-Row -Mailbox '(org-wide)' -DisplayName '' -MailboxType 'TransportRule' `
+                -Source 'TransportRule' -RuleName $tr.Name -RuleIdentity "$($tr.Guid)" `
+                -Enabled ("$($tr.State)" -eq 'Enabled') -Action $prop -Target $t.Address -TargetType $t.Type `
+                -Scope $t.Scope -KeepsCopy ($prop -ne 'RedirectMessageTo') `
+                -Notes "Mode=$($tr.Mode); Priority=$($tr.Priority)"))
+        }
+    }
+}
+
+# ---------------------------------------------------------------- Org-level controls
+Write-Host 'Reading org forwarding controls...' -ForegroundColor Cyan
+$orgControls = [System.Collections.Generic.List[object]]::new()
+
+foreach ($pol in @(Get-HostedOutboundSpamFilterPolicy)) {
+    $orgControls.Add([pscustomobject]@{
+        Control = 'OutboundSpamPolicy'
+        Name    = $pol.Name
+        Setting = 'AutoForwardingMode'
+        Value   = "$($pol.AutoForwardingMode)"
+        Meaning = switch ("$($pol.AutoForwardingMode)") {
+            'Automatic' { 'System-controlled (currently blocks external auto-forwarding)' }
+            'Off'       { 'External auto-forwarding blocked' }
+            'On'        { 'External auto-forwarding ALLOWED' }
+            default     { '' }
+        }
+    })
+}
+
+foreach ($rd in @(Get-RemoteDomain)) {
+    $orgControls.Add([pscustomobject]@{
+        Control = 'RemoteDomain'
+        Name    = "$($rd.Name) ($($rd.DomainName))"
+        Setting = 'AutoForwardEnabled'
+        Value   = "$($rd.AutoForwardEnabled)"
+        Meaning = $(if ($rd.AutoForwardEnabled) { 'Auto-forward to this domain allowed' } else { 'Auto-forward to this domain blocked' })
+    })
+}
+
+# ---------------------------------------------------------------- Export
+New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+$prefix  = '{0}_{1}' -f $defaultDomain, (Get-Date -Format 'yyyyMMdd-HHmm')
+$fwdCsv  = Join-Path $OutputFolder "$prefix-Forwarding.csv"
+$orgCsv  = Join-Path $OutputFolder "$prefix-OrgControls.csv"
+$errCsv  = Join-Path $OutputFolder "$prefix-Errors.csv"
+
+$results     | Export-Csv -Path $fwdCsv -NoTypeInformation -Encoding UTF8
+$orgControls | Export-Csv -Path $orgCsv -NoTypeInformation -Encoding UTF8
+if ($errors.Count) { $errors | Export-Csv -Path $errCsv -NoTypeInformation -Encoding UTF8 }
+
+# ---------------------------------------------------------------- Console summary
+Write-Host ''
+Write-Host "=== Forwarding summary: $defaultDomain ===" -ForegroundColor Green
+Write-Host "Mailboxes scanned      : $total"
+Write-Host "Forwarding entries     : $($results.Count)"
+$results | Group-Object Source | Sort-Object Count -Descending |
+    ForEach-Object { Write-Host ("  {0,-32}: {1}" -f $_.Name, $_.Count) }
+
+$external = @($results | Where-Object { $_.Scope -eq 'External' })
+Write-Host "External targets       : $($external.Count)" -ForegroundColor ($(if ($external.Count) { 'Yellow' } else { 'Green' }))
+if ($external.Count) {
+    $external | Sort-Object Mailbox |
+        Format-Table Mailbox, Source, RuleName, Enabled, Action, Target -AutoSize | Out-String | Write-Host
+}
+
+$openPolicies = @($orgControls | Where-Object { $_.Control -eq 'OutboundSpamPolicy' -and $_.Value -eq 'On' })
+if ($openPolicies.Count) {
+    Write-Host "WARNING: outbound spam policies allowing external auto-forwarding: $($openPolicies.Name -join ', ')" -ForegroundColor Yellow
+}
+if ($errors.Count) {
+    Write-Host "Inbox rules unreadable for $($errors.Count) mailbox(es) - see $errCsv" -ForegroundColor Yellow
+}
+
+Write-Host ''
+Write-Host "Report      : $fwdCsv"
+Write-Host "Org controls: $orgCsv"
+
+if ($weConnected -and $AppId) { Disconnect-ExchangeOnline -Confirm:$false | Out-Null }
