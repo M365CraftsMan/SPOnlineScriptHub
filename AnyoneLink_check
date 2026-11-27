@@ -1,0 +1,366 @@
+#Requires -Version 7.2
+#Requires -Modules PnP.PowerShell
+<#
+.SYNOPSIS
+    SharePoint Online "Anyone" link finder + item-level permission report.
+    One-time run, interactive auth via your own registered PnP Entra app. READ-ONLY.
+
+.DESCRIPTION
+    Mode AnyoneLinks (default, fast):
+        Every sharing link creates a SharePoint group named
+            SharingLinks.<ItemUniqueId>.<LinkKind>.<ShareId>
+        The script reads each site's groups, keeps AnonymousView / AnonymousEdit,
+        resolves each one to its file/folder, pulls link details (URL, created by,
+        expiry) and dumps that item's permissions.
+
+    Mode Full (slow - hours to days on a big tenant):
+        Everything above, plus web / list / item unique-permission rows for every
+        non-system list in every web of every site.
+
+.OUTPUTS
+    <OutputFolder>\AnyoneLinks.csv        one row per Anyone link
+    <OutputFolder>\ItemPermissions.csv    permission rows (Anyone items, or everything in Full mode)
+    <OutputFolder>\SiteErrors.csv         sites that failed (access denied, etc.)
+    <OutputFolder>\completed_sites.txt    resume marker - rerun with same -OutputFolder to continue
+
+.EXAMPLE
+    # ALWAYS test on one site that you know has an Anyone link first
+    .\Get-SPOAnyoneLinkReport.ps1 -TenantName contoso -ClientId 00000000-0000-0000-0000-000000000000 `
+        -SiteUrls https://contoso.sharepoint.com/sites/Finance
+
+.EXAMPLE
+    # Whole tenant incl. OneDrive
+    .\Get-SPOAnyoneLinkReport.ps1 -TenantName contoso -ClientId <guid> -IncludeOneDrive
+
+.EXAMPLE
+    # Resume an interrupted run
+    .\Get-SPOAnyoneLinkReport.ps1 -TenantName contoso -ClientId <guid> -OutputFolder .\SPOPermReport_20261128_0500
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$TenantName,            # 'contoso' from contoso.sharepoint.com
+    [Parameter(Mandatory)][string]$ClientId,              # your PnP app registration (delegated SharePoint AllSites.FullControl)
+    [ValidateSet('AnyoneLinks', 'Full')][string]$Mode = 'AnyoneLinks',
+    [switch]$IncludeOneDrive,
+    [switch]$IncludeOrgLinks,                             # also report "People in <org>" links
+    [switch]$SkipLinkDetails,                             # skip GetSharingInformation enrichment
+    [string[]]$SiteUrls,                                  # optional subset (testing)
+    [string]$OutputFolder = (Join-Path (Get-Location) ("SPOPermReport_{0:yyyyMMdd_HHmm}" -f (Get-Date)))
+)
+
+$ErrorActionPreference = 'Stop'
+$env:PNPPOWERSHELL_UPDATECHECK = 'Off'
+
+#region ---------- Helpers ----------
+
+$PrincipalTypes = @{ 1 = 'User'; 2 = 'DistributionList'; 4 = 'SecurityGroup'; 8 = 'SharePointGroup' }
+$LinkKindEnum   = @{ OrganizationView = 2; OrganizationEdit = 3; AnonymousView = 4; AnonymousEdit = 5 }
+$GroupRegex     = '^SharingLinks\.(?<uid>[0-9a-fA-F-]{36})\.(?<kind>[A-Za-z]+)\.(?<share>[0-9a-fA-F-]{36})$'
+
+function Test-HasProp($Obj, [string]$Name) {
+    if ($null -eq $Obj) { return $false }
+    if ($Obj -is [System.Collections.IDictionary]) { return $Obj.Contains($Name) }
+    return ($Obj.PSObject.Properties.Name -contains $Name)
+}
+
+function Invoke-SPRest {
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)]$Connection,
+        [ValidateSet('Get', 'Post')][string]$Method = 'Get',
+        [int]$MaxRetries = 6
+    )
+    for ($i = 0; ; $i++) {
+        try {
+            return Invoke-PnPSPRestMethod -Url $Url -Method $Method -Connection $Connection -ErrorAction Stop
+        }
+        catch {
+            $msg = $_.Exception.Message
+            if ($i -lt $MaxRetries -and $msg -match '429|503|Too many requests|Server Unavailable|throttl') {
+                $wait = [math]::Min(300, [math]::Pow(2, $i + 2))
+                Write-Warning "Throttled ($($i + 1)/$MaxRetries), sleeping $wait s"
+                Start-Sleep -Seconds $wait
+                continue
+            }
+            throw
+        }
+    }
+}
+
+function Get-SPRestCollection {
+    param([string]$Url, $Connection)
+    $next = $Url
+    while ($next) {
+        $r = Invoke-SPRest -Url $next -Connection $Connection
+        if (Test-HasProp $r 'value') { $r.value } else { $r }
+        $next = if (Test-HasProp $r 'odata.nextLink') { $r.'odata.nextLink' } else { $null }
+    }
+}
+
+function Get-AllWebUrls {
+    param([string]$WebUrl, $Connection)
+    $WebUrl
+    foreach ($w in (Get-SPRestCollection -Connection $Connection -Url "$WebUrl/_api/web/webs?`$select=Url")) {
+        if ($w.Url) { Get-AllWebUrls -WebUrl $w.Url -Connection $Connection }
+    }
+}
+
+function Resolve-ItemByUniqueId {
+    param([string]$UniqueId, [string[]]$WebUrls, $Connection)
+    foreach ($w in $WebUrls) {
+        foreach ($api in 'GetFileById', 'GetFolderById') {
+            try {
+                $base = "$w/_api/web/$api('$UniqueId')/ListItemAllFields"
+                $li = Invoke-SPRest -Connection $Connection -Url "$($base)?`$select=Id,FileRef,FileLeafRef,Modified,Author/EMail,Author/Title&`$expand=Author"
+                if (-not $li -or -not $li.Id) { continue }
+                $list = Invoke-SPRest -Connection $Connection -Url "$base/ParentList?`$select=Id,Title"
+                return [pscustomobject]@{
+                    WebUrl    = $w
+                    ListId    = $list.Id
+                    ListTitle = $list.Title
+                    ItemId    = $li.Id
+                    FileRef   = $li.FileRef
+                    Name      = $li.FileLeafRef
+                    ItemType  = if ($api -eq 'GetFileById') { 'File' } else { 'Folder' }
+                    Author    = $li.Author.EMail ?? $li.Author.Title
+                    Modified  = $li.Modified
+                }
+            }
+            catch { }   # 404 = not in this web / not this type -> try next
+        }
+    }
+    return $null
+}
+
+function Get-LinkDetails {
+    param($Resolved, [string]$ShareId, [string]$LinkKind, $Connection)
+    try {
+        $url = "$($Resolved.WebUrl)/_api/web/lists(guid'$($Resolved.ListId)')/GetItemById($($Resolved.ItemId))/GetSharingInformation?`$expand=permissionsInformation"
+        $si = Invoke-SPRest -Method Post -Connection $Connection -Url $url
+        $links = $si.permissionsInformation.links
+        if (Test-HasProp $links 'results') { $links = $links.results }
+        $details = @($links | ForEach-Object { $_.linkDetails } | Where-Object { $_ })
+        $d = $details | Where-Object { "$($_.ShareId)".Trim('{}') -eq $ShareId } | Select-Object -First 1
+        if (-not $d) { $d = $details | Where-Object { [int]$_.LinkKind -eq $LinkKindEnum[$LinkKind] } | Select-Object -First 1 }
+        if (-not $d) { return [pscustomobject]@{ Url = ''; Created = ''; CreatedBy = ''; Expiration = ''; Status = 'LinkNotReturned' } }
+        return [pscustomobject]@{
+            Url        = $d.Url
+            Created    = $d.Created
+            CreatedBy  = $d.CreatedBy.email ?? $d.CreatedBy.name
+            Expiration = $d.Expiration
+            Status     = 'OK'
+        }
+    }
+    catch {
+        return [pscustomobject]@{ Url = ''; Created = ''; CreatedBy = ''; Expiration = ''; Status = "Error: $($_.Exception.Message)" }
+    }
+}
+
+function Get-PermissionRows {
+    param([string]$ApiUrl, $Connection, [string]$SiteUrl, [string]$Scope,
+          [string]$WebUrl, [string]$ListTitle, $ItemId, [string]$Path)
+    $ras = Get-SPRestCollection -Connection $Connection -Url "$ApiUrl/roleassignments?`$expand=Member,RoleDefinitionBindings&`$select=Member/Title,Member/LoginName,Member/PrincipalType,RoleDefinitionBindings/Name"
+    foreach ($ra in $ras) {
+        $rdb = $ra.RoleDefinitionBindings
+        if (Test-HasProp $rdb 'results') { $rdb = $rdb.results }
+        $roles = @($rdb | ForEach-Object { $_.Name } | Where-Object { $_ -notlike '*Limited Access*' }) -join '; '
+        if (-not $roles) { continue }   # Limited Access only = noise
+        $ptype = [int]$ra.Member.PrincipalType
+        [pscustomobject][ordered]@{
+            SiteUrl       = $SiteUrl
+            Scope         = $Scope
+            WebUrl        = $WebUrl
+            ListTitle     = $ListTitle
+            ItemId        = $ItemId
+            Path          = $Path
+            Principal     = $ra.Member.Title
+            LoginName     = $ra.Member.LoginName
+            PrincipalType = $PrincipalTypes[$ptype] ?? "$ptype"
+            Permissions   = $roles
+            IsAnyoneLink  = [bool]($ra.Member.Title -match '^SharingLinks\..+\.Anonymous(View|Edit)\.')
+        }
+    }
+}
+
+function Write-Rows($Rows, [string]$Path) {
+    $arr = @($Rows | Where-Object { $_ })
+    if ($arr.Count) { $arr | Export-Csv -Path $Path -Append -NoTypeInformation -Encoding utf8 }
+    return $arr.Count
+}
+
+#endregion
+
+#region ---------- Setup ----------
+
+New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+$anyoneCsv = Join-Path $OutputFolder 'AnyoneLinks.csv'
+$permCsv   = Join-Path $OutputFolder 'ItemPermissions.csv'
+$errCsv    = Join-Path $OutputFolder 'SiteErrors.csv'
+$doneFile  = Join-Path $OutputFolder 'completed_sites.txt'
+
+$done = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+if (Test-Path $doneFile) { Get-Content $doneFile | ForEach-Object { [void]$done.Add($_.Trim()) } }
+
+$linkKinds = @('AnonymousView', 'AnonymousEdit')
+if ($IncludeOrgLinks) { $linkKinds += 'OrganizationView', 'OrganizationEdit' }
+
+Write-Host "Connecting to SharePoint admin center (interactive)..." -ForegroundColor Cyan
+Connect-PnPOnline -Url "https://$TenantName-admin.sharepoint.com" -Interactive -ClientId $ClientId
+
+$tenant = Get-PnPTenant
+Write-Host "Tenant SharingCapability: $($tenant.SharingCapability)" -ForegroundColor Yellow
+
+Write-Host "Enumerating sites..." -ForegroundColor Cyan
+$excludeTemplates = 'SRCHCEN#0', 'SPSMSITEHOST#0', 'APPCATALOG#0', 'POINTPUBLISHINGHUB#0', 'EDISC#0', 'STS#-1', 'RedirectSite#0'
+$allSites = if ($IncludeOneDrive) { Get-PnPTenantSite -IncludeOneDriveSites } else { Get-PnPTenantSite }
+if ($SiteUrls) {
+    $wanted = $SiteUrls | ForEach-Object { $_.TrimEnd('/') }
+    $allSites = $allSites | Where-Object { $wanted -contains $_.Url.TrimEnd('/') }
+}
+$sites = @($allSites | Where-Object { $_.Template -notin $excludeTemplates -and $_.LockState -ne 'NoAccess' })
+Write-Host "Sites in scope: $($sites.Count)  (already completed: $($done.Count))" -ForegroundColor Cyan
+
+#endregion
+
+#region ---------- Main loop ----------
+
+$i = 0; $totalLinks = 0; $totalPerms = 0; $totalErrors = 0
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+foreach ($site in $sites) {
+    $i++
+    $siteUrl = $site.Url.TrimEnd('/')
+    if ($done.Contains($siteUrl)) { continue }
+
+    Write-Progress -Activity "Scanning ($Mode)" -Status "$i / $($sites.Count)  links:$totalLinks  errors:$totalErrors  $siteUrl" `
+        -PercentComplete ([math]::Floor(100 * $i / [math]::Max(1, $sites.Count)))
+
+    $stage = 'Connect'
+    try {
+        $c = Connect-PnPOnline -Url $siteUrl -Interactive -ClientId $ClientId -ReturnConnection
+        $authority = ([uri]$siteUrl).GetLeftPart([System.UriPartial]::Authority)
+        $allWebs = $null   # lazy-loaded
+
+        # ----- Anyone links via SharingLinks.* groups -----
+        $stage = 'SiteGroups'
+        $groups = Get-SPRestCollection -Connection $c -Url "$siteUrl/_api/web/sitegroups?`$select=Id,Title&`$top=5000"
+        $linkGroups = foreach ($g in $groups) {
+            if ($g.Title -match $GroupRegex -and $Matches.kind -in $linkKinds) {
+                [pscustomobject]@{ Title = $g.Title; UniqueId = $Matches.uid; Kind = $Matches.kind; ShareId = $Matches.share }
+            }
+        }
+
+        $stage = 'ResolveLinks'
+        $resolvedCache = @{}
+        $anyoneRows = [System.Collections.Generic.List[object]]::new()
+        $permRows   = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($lg in $linkGroups) {
+            if (-not $resolvedCache.ContainsKey($lg.UniqueId)) {
+                $res = Resolve-ItemByUniqueId -UniqueId $lg.UniqueId -WebUrls @($siteUrl) -Connection $c
+                if (-not $res) {
+                    if ($null -eq $allWebs) { $allWebs = @(Get-AllWebUrls -WebUrl $siteUrl -Connection $c) }
+                    $sub = @($allWebs | Select-Object -Skip 1)
+                    if ($sub.Count) { $res = Resolve-ItemByUniqueId -UniqueId $lg.UniqueId -WebUrls $sub -Connection $c }
+                }
+                $resolvedCache[$lg.UniqueId] = $res
+
+                # Item permissions for this item (once). Full mode covers it later, so skip there.
+                if ($res -and $Mode -ne 'Full') {
+                    $api = "$($res.WebUrl)/_api/web/lists(guid'$($res.ListId)')/items($($res.ItemId))"
+                    Get-PermissionRows -ApiUrl $api -Connection $c -SiteUrl $siteUrl -Scope 'Item' -WebUrl $res.WebUrl `
+                        -ListTitle $res.ListTitle -ItemId $res.ItemId -Path ($authority + $res.FileRef) |
+                        ForEach-Object { $permRows.Add($_) }
+                }
+            }
+            $res = $resolvedCache[$lg.UniqueId]
+
+            $ld = if ($res -and -not $SkipLinkDetails) {
+                Get-LinkDetails -Resolved $res -ShareId $lg.ShareId -LinkKind $lg.Kind -Connection $c
+            } else { [pscustomobject]@{ Url = ''; Created = ''; CreatedBy = ''; Expiration = ''; Status = if ($res) { 'Skipped' } else { 'N/A' } } }
+
+            $anyoneRows.Add([pscustomobject][ordered]@{
+                SiteUrl          = $siteUrl
+                SiteTemplate     = $site.Template
+                SiteSharing      = "$($site.SharingCapability)"
+                WebUrl           = $res.WebUrl
+                Library          = $res.ListTitle
+                ItemType         = $res.ItemType
+                FileName         = $res.Name
+                FullUrl          = if ($res) { $authority + $res.FileRef } else { '' }
+                ItemId           = $res.ItemId
+                LinkKind         = $lg.Kind
+                LinkUrl          = $ld.Url
+                LinkCreated      = $ld.Created
+                LinkCreatedBy    = $ld.CreatedBy
+                LinkExpiration   = $ld.Expiration
+                LinkDetailStatus = $ld.Status
+                ItemAuthor       = $res.Author
+                ItemModified     = $res.Modified
+                SharingGroup     = $lg.Title
+                UniqueId         = $lg.UniqueId
+                ResolveStatus    = if ($res) { 'Resolved' } else { 'Unresolved (item deleted, or a non-file list item)' }
+            })
+        }
+
+        # ----- Full mode: web/list/item unique permissions -----
+        if ($Mode -eq 'Full') {
+            $stage = 'FullScan'
+            if ($null -eq $allWebs) { $allWebs = @(Get-AllWebUrls -WebUrl $siteUrl -Connection $c) }
+            foreach ($w in $allWebs) {
+                $web = Invoke-SPRest -Connection $c -Url "$w/_api/web?`$select=HasUniqueRoleAssignments"
+                if ($w -eq $siteUrl -or $web.HasUniqueRoleAssignments) {
+                    Get-PermissionRows -ApiUrl "$w/_api/web" -Connection $c -SiteUrl $siteUrl -Scope 'Web' -WebUrl $w -Path $w |
+                        ForEach-Object { $permRows.Add($_) }
+                }
+
+                $lists = Get-SPRestCollection -Connection $c -Url "$w/_api/web/lists?`$select=Id,Title,Hidden,IsSystemList,HasUniqueRoleAssignments,ItemCount,RootFolder/ServerRelativeUrl&`$expand=RootFolder"
+                foreach ($l in ($lists | Where-Object { -not $_.Hidden -and -not $_.IsSystemList })) {
+                    $listApi = "$w/_api/web/lists(guid'$($l.Id)')"
+                    if ($l.HasUniqueRoleAssignments) {
+                        Get-PermissionRows -ApiUrl $listApi -Connection $c -SiteUrl $siteUrl -Scope 'List' -WebUrl $w `
+                            -ListTitle $l.Title -Path ($authority + $l.RootFolder.ServerRelativeUrl) |
+                            ForEach-Object { $permRows.Add($_) }
+                    }
+                    if ([int]$l.ItemCount -eq 0) { continue }
+
+                    $items = Get-SPRestCollection -Connection $c -Url "$listApi/items?`$select=Id,FileRef,HasUniqueRoleAssignments&`$top=5000"
+                    foreach ($it in ($items | Where-Object { $_.HasUniqueRoleAssignments })) {
+                        Get-PermissionRows -ApiUrl "$listApi/items($($it.Id))" -Connection $c -SiteUrl $siteUrl -Scope 'Item' `
+                            -WebUrl $w -ListTitle $l.Title -ItemId $it.Id -Path ($authority + $it.FileRef) |
+                            ForEach-Object { $permRows.Add($_) }
+                    }
+                }
+            }
+        }
+
+        $stage = 'Export'
+        $totalLinks += Write-Rows $anyoneRows $anyoneCsv
+        $totalPerms += Write-Rows $permRows $permCsv
+        Add-Content -Path $doneFile -Value $siteUrl
+        [void]$done.Add($siteUrl)
+    }
+    catch {
+        $totalErrors++
+        [pscustomobject][ordered]@{
+            SiteUrl  = $siteUrl
+            Template = $site.Template
+            Stage    = $stage
+            Error    = $_.Exception.Message
+            Time     = (Get-Date).ToString('s')
+        } | Export-Csv -Path $errCsv -Append -NoTypeInformation -Encoding utf8
+        Write-Warning "[$stage] $siteUrl -> $($_.Exception.Message)"
+    }
+}
+
+Write-Progress -Activity "Scanning ($Mode)" -Completed
+$sw.Stop()
+
+#endregion
+
+Write-Host ""
+Write-Host "Done in $([math]::Round($sw.Elapsed.TotalMinutes,1)) min" -ForegroundColor Green
+Write-Host "  Anyone/sharing links : $totalLinks  -> $anyoneCsv"
+Write-Host "  Permission rows      : $totalPerms  -> $permCsv"
+Write-Host "  Site errors          : $totalErrors  -> $errCsv"
+if ($totalErrors) { Write-Host "  Fix access on errored sites, then rerun with -OutputFolder '$OutputFolder' to resume." -ForegroundColor Yellow }
