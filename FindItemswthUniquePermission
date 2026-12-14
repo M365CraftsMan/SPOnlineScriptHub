@@ -1,0 +1,342 @@
+#Requires -Version 7.4
+#Requires -Modules PnP.PowerShell
+<#
+.SYNOPSIS
+    Finds every web, list, library, folder, file and list item with unique (broken-inheritance)
+    permissions across all SharePoint Online sites in a tenant. Read-only: changes nothing.
+
+.DESCRIPTION
+    - Enumerates sites via the tenant admin endpoint (or uses -SiteUrls for a subset).
+    - Walks every subweb, every non-hidden/non-catalog list, and (unless -SkipItems) every item.
+    - Uses REST with $select=HasUniqueRoleAssignments in 5000-item pages, NOT one call per item,
+      so large libraries stay workable.
+    - Writes results per site to CSV and keeps a checkpoint file, so a crashed/killed run resumes
+      where it stopped (re-run with the same -OutputFolder).
+    - Optional -IncludePermissionDetails resolves who has access on each object and flags
+      sharing links, Everyone / Everyone-except-external-users, and guest accounts.
+      This costs one extra call per unique object.
+
+    AUTH: App-only with certificate. Since Sept 2024 PnP requires your own Entra app.
+    Create one (needs Global Admin / App Admin consent in the client tenant):
+
+        Register-PnPEntraIDApp -ApplicationName "CL-UniquePermScan" `
+            -Tenant contoso.onmicrosoft.com -Store CurrentUser `
+            -SharePointApplicationPermissions "Sites.FullControl.All" -Interactive
+
+    Sites.FullControl.All is needed because reading role assignments requires the
+    EnumeratePermissions right, which Sites.Read.All does not grant. The script itself
+    only issues GET requests.
+
+.EXAMPLE
+    # Fast first pass: webs + lists/libraries only
+    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -TenantId contoso.onmicrosoft.com `
+        -ClientId <appId> -CertificateThumbprint <thumb> -SkipItems
+
+.EXAMPLE
+    # Full scan with who-has-access, OneDrive included, resumable
+    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -TenantId contoso.onmicrosoft.com `
+        -ClientId <appId> -CertificateThumbprint <thumb> -IncludeOneDrive -IncludePermissionDetails `
+        -OutputFolder C:\Reports\Contoso_UniquePerms
+
+.EXAMPLE
+    # Test on two sites first
+    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -TenantId contoso.onmicrosoft.com `
+        -ClientId <appId> -CertificatePath .\scan.pfx -CertificatePassword (Read-Host -AsSecureString) `
+        -SiteUrls https://contoso.sharepoint.com/sites/HR,https://contoso.sharepoint.com/sites/Finance `
+        -IncludePermissionDetails
+#>
+[CmdletBinding()]
+param(
+    # Prefix of <prefix>.sharepoint.com
+    [Parameter(Mandatory)] [string] $SharePointTenant,
+    # contoso.onmicrosoft.com or tenant GUID
+    [Parameter(Mandatory)] [string] $TenantId,
+    [Parameter(Mandatory)] [string] $ClientId,
+
+    # Use ONE of: thumbprint (Windows cert store) or PFX path
+    [string] $CertificateThumbprint,
+    [string] $CertificatePath,
+    [securestring] $CertificatePassword,
+
+    [string] $OutputFolder = (Join-Path (Get-Location) ("UniquePerms_{0}_{1:yyyyMMdd_HHmm}" -f $SharePointTenant, (Get-Date))),
+
+    # Scan only these site collections (skips tenant enumeration)
+    [string[]] $SiteUrls,
+
+    [switch] $IncludeOneDrive,
+    [switch] $SkipItems,
+    [switch] $IncludePermissionDetails,
+
+    # Lists/libraries to ignore (system noise). Matched on title.
+    [string[]] $ExcludedListTitles = @(
+        'Form Templates', 'Style Library', 'Preservation Hold Library', 'appdata', 'appfiles',
+        'Composed Looks', 'Converted Forms', 'List Template Gallery', 'Master Page Gallery',
+        'Solution Gallery', 'Theme Gallery', 'Web Part Gallery', 'Workflow History', 'Workflow Tasks',
+        'TaxonomyHiddenList', 'User Information List', 'Sharing Links', 'Access Requests'
+    )
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not $CertificateThumbprint -and -not $CertificatePath) {
+    throw "Provide -CertificateThumbprint or -CertificatePath."
+}
+
+# ---------------------------------------------------------------- output / checkpoint
+New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+$ResultsCsv    = Join-Path $OutputFolder 'UniquePermissions.csv'
+$ErrorsCsv     = Join-Path $OutputFolder 'Errors.csv'
+$CheckpointTxt = Join-Path $OutputFolder 'CompletedSites.txt'
+$LogFile       = Join-Path $OutputFolder 'Run.log'
+
+$completed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+if (Test-Path $CheckpointTxt) {
+    Get-Content $CheckpointTxt | Where-Object { $_ } | ForEach-Object { [void]$completed.Add($_.Trim()) }
+}
+
+function Write-Log([string]$Message, [string]$Level = 'INFO') {
+    $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message
+    Add-Content -Path $LogFile -Value $line
+    if ($Level -eq 'WARN') { Write-Warning $Message } elseif ($Level -eq 'ERROR') { Write-Host $line -ForegroundColor Red } else { Write-Verbose $line }
+}
+
+function Write-ErrorRecord([string]$SiteUrl, [string]$Target, [string]$Message) {
+    [pscustomobject]@{ Time = (Get-Date).ToString('s'); SiteUrl = $SiteUrl; Target = $Target; Error = $Message } |
+        Export-Csv -Path $ErrorsCsv -Append -NoTypeInformation -Encoding utf8
+    Write-Log "$SiteUrl | $Target | $Message" 'ERROR'
+}
+
+# ---------------------------------------------------------------- connection
+function Connect-Site([string]$Url) {
+    $p = @{ Url = $Url; ClientId = $ClientId; Tenant = $TenantId; ReturnConnection = $true }
+    if ($CertificateThumbprint) { $p.Thumbprint = $CertificateThumbprint }
+    else {
+        $p.CertificatePath = $CertificatePath
+        if ($CertificatePassword) { $p.CertificatePassword = $CertificatePassword }
+    }
+    Connect-PnPOnline @p
+}
+
+# ---------------------------------------------------------------- REST helpers
+# GET with backoff on throttling / transient errors
+function Invoke-SPGet([string]$Url, $Connection) {
+    $attempt = 0
+    while ($true) {
+        try {
+            $raw = Invoke-PnPSPRestMethod -Method Get -Url $Url -Connection $Connection -Raw -ErrorAction Stop
+            return ($raw | ConvertFrom-Json -Depth 30)
+        }
+        catch {
+            $attempt++
+            $msg = $_.Exception.Message
+            if ($attempt -ge 7 -or $msg -notmatch '429|503|504|throttl|Too Many|timed? ?out|temporarily|ServiceUnavailable') { throw }
+            $wait = [math]::Min(300, [math]::Pow(2, $attempt) * 5)
+            Write-Log "Throttled/transient ($attempt) on $Url - sleeping $wait s" 'WARN'
+            Start-Sleep -Seconds $wait
+        }
+    }
+}
+
+# Streams every element of a (paged) REST collection; handles nometadata and verbose shapes
+function Get-SPCollection([string]$Url, $Connection) {
+    $next = $Url
+    while ($next) {
+        $resp = Invoke-SPGet -Url $next -Connection $Connection
+        if ($null -ne $resp.value)          { $resp.value }
+        elseif ($null -ne $resp.d.results)  { $resp.d.results }
+        $next = $resp.'odata.nextLink'
+        if (-not $next) { $next = $resp.'@odata.nextLink' }
+        if (-not $next -and $resp.d) { $next = $resp.d.__next }
+    }
+}
+
+function Get-Results($value) {
+    # verbose OData wraps arrays in .results
+    if ($null -ne $value -and $value -isnot [array] -and $value.PSObject.Properties['results']) { return $value.results }
+    return $value
+}
+
+# Who has access on an object (API base url of web / list / item)
+function Get-PermissionInfo([string]$ObjectApiUrl, $Connection) {
+    $url = $ObjectApiUrl + '/roleassignments?$expand=Member,RoleDefinitionBindings' +
+           '&$select=Member/Title,Member/LoginName,Member/PrincipalType,RoleDefinitionBindings/Name'
+    $entries   = [System.Collections.Generic.List[string]]::new()
+    $linkTypes = [System.Collections.Generic.HashSet[string]]::new()
+    $everyone  = $false
+    $external  = $false
+
+    foreach ($ra in (Get-SPCollection -Url $url -Connection $Connection)) {
+        $roles = @(Get-Results $ra.RoleDefinitionBindings | Where-Object { $_.Name -ne 'Limited Access' } | ForEach-Object Name)
+        if ($roles.Count -eq 0) { continue }   # Limited Access only = noise
+
+        $login = [string]$ra.Member.LoginName
+        $title = [string]$ra.Member.Title
+
+        if ($login -match '^SharingLinks\.[^.]+\.([A-Za-z]+)\.') { [void]$linkTypes.Add($Matches[1]) }
+        if ($login -match 'spo-grid-all-users|c:0\(\.s\|true|c:0-\.f\|rolemanager\|everyone') { $everyone = $true }
+        if ($login -match '#ext#|urn%3aspo%3aguest|urn:spo:guest') { $external = $true }
+
+        $entries.Add(('{0} [{1}]' -f $title, ($roles -join ',')))
+    }
+
+    [pscustomobject]@{
+        Permissions      = $entries -join ' | '
+        SharingLinkTypes = ($linkTypes | Sort-Object) -join ','
+        HasEveryone      = $everyone
+        HasExternal      = $external
+    }
+}
+
+function New-Record {
+    param($SiteUrl, $WebUrl, $ObjectType, $ListTitle, $Name, $Url, $ItemId, $ApiUrl, $Connection)
+    $rec = [ordered]@{
+        SiteUrl          = $SiteUrl
+        WebUrl           = $WebUrl
+        ObjectType       = $ObjectType
+        ListTitle        = $ListTitle
+        Name             = $Name
+        Url              = $Url
+        ItemId           = $ItemId
+        Permissions      = ''
+        SharingLinkTypes = ''
+        HasEveryone      = ''
+        HasExternal      = ''
+        ScannedAt        = (Get-Date).ToString('s')
+    }
+    if ($IncludePermissionDetails) {
+        try {
+            $p = Get-PermissionInfo -ObjectApiUrl $ApiUrl -Connection $Connection
+            $rec.Permissions      = $p.Permissions
+            $rec.SharingLinkTypes = $p.SharingLinkTypes
+            $rec.HasEveryone      = $p.HasEveryone
+            $rec.HasExternal      = $p.HasExternal
+        }
+        catch { $rec.Permissions = "ERROR: $($_.Exception.Message)" }
+    }
+    [pscustomobject]$rec
+}
+
+# ---------------------------------------------------------------- scanners
+function Get-WebUrlsRecursive([string]$WebUrl, $Connection) {
+    $WebUrl
+    foreach ($w in (Get-SPCollection -Url ($WebUrl + '/_api/web/webs?$select=Url') -Connection $Connection)) {
+        Get-WebUrlsRecursive -WebUrl $w.Url -Connection $Connection
+    }
+}
+
+function Invoke-SiteScan([string]$SiteUrl) {
+    $conn    = Connect-Site $SiteUrl
+    $origin  = ([uri]$SiteUrl).GetLeftPart([UriPartial]::Authority)
+    $results = [System.Collections.Generic.List[object]]::new()
+    $isRootWeb = $true
+
+    foreach ($webUrl in (Get-WebUrlsRecursive -WebUrl $SiteUrl -Connection $conn)) {
+        $webApi = "$webUrl/_api/web"
+        try {
+            # --- web (root web is always "unique" by definition, so only report subwebs)
+            $web = Invoke-SPGet -Url ($webApi + '?$select=Title,Url,HasUniqueRoleAssignments') -Connection $conn
+            if (-not $isRootWeb -and $web.HasUniqueRoleAssignments) {
+                $results.Add((New-Record -SiteUrl $SiteUrl -WebUrl $webUrl -ObjectType 'Subsite' -ListTitle '' `
+                    -Name $web.Title -Url $webUrl -ItemId '' -ApiUrl $webApi -Connection $conn))
+            }
+            $isRootWeb = $false
+
+            # --- lists / libraries
+            $listsUrl = $webApi + '/lists?$select=Id,Title,BaseType,BaseTemplate,ItemCount,IsCatalog,Hidden,' +
+                        'HasUniqueRoleAssignments,RootFolder/ServerRelativeUrl&$expand=RootFolder&$filter=Hidden%20eq%20false'
+            $lists = @(Get-SPCollection -Url $listsUrl -Connection $conn | Where-Object {
+                -not $_.IsCatalog -and $_.Title -notin $ExcludedListTitles
+            })
+
+            foreach ($list in $lists) {
+                $listApi   = "$webApi/lists(guid'$($list.Id)')"
+                $isLibrary = ($list.BaseType -eq 1)
+                $listUrl   = $origin + $list.RootFolder.ServerRelativeUrl
+
+                if ($list.HasUniqueRoleAssignments) {
+                    $results.Add((New-Record -SiteUrl $SiteUrl -WebUrl $webUrl `
+                        -ObjectType ($(if ($isLibrary) { 'Library' } else { 'List' })) -ListTitle $list.Title `
+                        -Name $list.Title -Url $listUrl -ItemId '' -ApiUrl $listApi -Connection $conn))
+                }
+
+                if ($SkipItems -or $list.ItemCount -eq 0) { continue }
+
+                # --- items / folders / files: 5000 per page, flag only those with unique perms
+                $itemsUrl = $listApi + '/items?$select=Id,FileRef,FileLeafRef,Title,FileSystemObjectType,HasUniqueRoleAssignments&$top=5000'
+                try {
+                    foreach ($item in (Get-SPCollection -Url $itemsUrl -Connection $conn)) {
+                        if (-not $item.HasUniqueRoleAssignments) { continue }
+
+                        $isFolder = ($item.FileSystemObjectType -eq 1)
+                        $type = if ($isFolder) { 'Folder' } elseif ($isLibrary) { 'File' } else { 'ListItem' }
+                        $name = if ($item.FileLeafRef) { $item.FileLeafRef } else { $item.Title }
+                        $url  = if ($isLibrary -or $isFolder) { $origin + $item.FileRef }
+                                else { "$listUrl/DispForm.aspx?ID=$($item.Id)" }
+
+                        $results.Add((New-Record -SiteUrl $SiteUrl -WebUrl $webUrl -ObjectType $type `
+                            -ListTitle $list.Title -Name $name -Url $url -ItemId $item.Id `
+                            -ApiUrl "$listApi/items($($item.Id))" -Connection $conn))
+                    }
+                }
+                catch { Write-ErrorRecord -SiteUrl $SiteUrl -Target "$webUrl :: $($list.Title) (items)" -Message $_.Exception.Message }
+            }
+        }
+        catch { Write-ErrorRecord -SiteUrl $SiteUrl -Target $webUrl -Message $_.Exception.Message }
+    }
+    return ,$results
+}
+
+# ---------------------------------------------------------------- site list
+if ($SiteUrls) {
+    $sites = $SiteUrls | ForEach-Object { [pscustomobject]@{ Url = $_.TrimEnd('/') } }
+}
+else {
+    Write-Host "Enumerating sites in $SharePointTenant..." -ForegroundColor Cyan
+    $adminConn = Connect-Site "https://$SharePointTenant-admin.sharepoint.com"
+    $skipTemplates = '^(REDIRECTSITE|SRCHCEN|SPSMSITEHOST|APPCATALOG|POINTPUBLISHINGHUB|POINTPUBLISHINGTOPIC|EDISC)#'
+    $sites = Get-PnPTenantSite -Connection $adminConn -IncludeOneDriveSites:$IncludeOneDrive |
+        Where-Object { $_.Template -notmatch $skipTemplates -and $_.LockState -ne 'NoAccess' } |
+        Sort-Object Url
+}
+
+$todo = @($sites | Where-Object { -not $completed.Contains($_.Url) })
+Write-Host ("Sites: {0} total, {1} already done, {2} to scan. Output: {3}" -f @($sites).Count, (@($sites).Count - $todo.Count), $todo.Count, $OutputFolder) -ForegroundColor Cyan
+Write-Log "Run started. Sites to scan: $($todo.Count). SkipItems=$SkipItems IncludePermissionDetails=$IncludePermissionDetails"
+
+# ---------------------------------------------------------------- main loop
+$i = 0
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+foreach ($site in $todo) {
+    $i++
+    Write-Progress -Activity 'Scanning for unique permissions' -Status "$i / $($todo.Count): $($site.Url)" -PercentComplete (($i / [math]::Max(1, $todo.Count)) * 100)
+    try {
+        $found = Invoke-SiteScan -SiteUrl $site.Url
+        if ($found.Count -gt 0) {
+            $found | Export-Csv -Path $ResultsCsv -Append -NoTypeInformation -Encoding utf8
+        }
+        Add-Content -Path $CheckpointTxt -Value $site.Url   # only after results are flushed
+        Write-Log "$($site.Url): $($found.Count) objects with unique permissions"
+    }
+    catch {
+        Write-ErrorRecord -SiteUrl $site.Url -Target 'site' -Message $_.Exception.Message
+    }
+}
+Write-Progress -Activity 'Scanning for unique permissions' -Completed
+
+# ---------------------------------------------------------------- summary
+Write-Host "`nDone in $([math]::Round($sw.Elapsed.TotalMinutes,1)) min." -ForegroundColor Green
+if (Test-Path $ResultsCsv) {
+    $all = Import-Csv $ResultsCsv
+    Write-Host "Objects with unique permissions: $($all.Count)"
+    $all | Group-Object ObjectType | Sort-Object Count -Descending | Format-Table Name, Count -AutoSize
+    Write-Host 'Top 10 sites by count:'
+    $all | Group-Object SiteUrl | Sort-Object Count -Descending | Select-Object -First 10 | Format-Table Count, Name -AutoSize
+    if ($IncludePermissionDetails) {
+        Write-Host ("Shared via links: {0} | Everyone/EEEU: {1} | Guests: {2}" -f
+            @($all | Where-Object SharingLinkTypes).Count,
+            @($all | Where-Object HasEveryone -eq 'True').Count,
+            @($all | Where-Object HasExternal -eq 'True').Count)
+    }
+}
+if (Test-Path $ErrorsCsv) { Write-Warning "Some objects failed - see $ErrorsCsv" }
+Write-Host "Results: $ResultsCsv"
