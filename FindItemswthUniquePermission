@@ -16,9 +16,9 @@
       sharing links, Everyone / Everyone-except-external-users, and guest accounts.
       This costs one extra call per unique object.
 
-    AUTH: Interactive (delegated) sign-in. You sign in once in the browser; MSAL caches the
-    token, so each later site connection is silent (expect one extra prompt for the admin host
-    and one for the -my OneDrive host).
+    AUTH: Interactive (delegated) sign-in. The script opens ONE connection per host
+    (tenant-admin, tenant, tenant-my) and reuses it for every site, so expect at most one
+    browser sign-in per host, not one per site.
 
     PnP still needs its own Entra app (the shared PnP Management Shell app was retired in
     Sept 2024). Create one with DELEGATED permissions (admin consent needed once):
@@ -108,6 +108,18 @@ function Connect-Site([string]$Url) {
     $p = @{ Url = $Url; ClientId = $ClientId; Interactive = $true; ReturnConnection = $true }
     if ($TenantId) { $p.Tenant = $TenantId }
     Connect-PnPOnline @p
+}
+
+# One connection per host (tenant.sharepoint.com / tenant-my / tenant-admin), reused for every site
+# on that host: the token audience is the host, so REST calls with absolute site URLs work.
+# Avoids a Connect-PnPOnline (and a possible browser prompt) per site.
+$script:HostConnections = @{}
+function Get-HostConnection([string]$Url) {
+    $authority = ([uri]$Url).GetLeftPart([UriPartial]::Authority)
+    if (-not $script:HostConnections.ContainsKey($authority)) {
+        $script:HostConnections[$authority] = Connect-Site $authority
+    }
+    $script:HostConnections[$authority]
 }
 
 # ---------------------------------------------------------------- REST helpers
@@ -210,20 +222,29 @@ function New-Record {
 }
 
 # ---------------------------------------------------------------- scanners
-function Get-WebUrlsRecursive([string]$WebUrl, $Connection) {
+function Get-WebUrlsRecursive([string]$WebUrl, $Connection, [string]$SiteUrl) {
     $WebUrl
-    foreach ($w in (Get-SPCollection -Url ($WebUrl + '/_api/web/webs?$select=Url') -Connection $Connection)) {
-        Get-WebUrlsRecursive -WebUrl $w.Url -Connection $Connection
+    try {
+        $subs = @(Get-SPCollection -Url ($WebUrl + '/_api/web/webs?$select=Url') -Connection $Connection)
+    }
+    catch {
+        if ($WebUrl -eq $SiteUrl) { throw }   # root web failing = whole site fails (e.g. no access)
+        # A restricted subsite should not abort the rest of the site collection
+        Write-ErrorRecord -SiteUrl $SiteUrl -Target "$WebUrl (subsites)" -Message $_.Exception.Message
+        return
+    }
+    foreach ($w in $subs) {
+        Get-WebUrlsRecursive -WebUrl $w.Url -Connection $Connection -SiteUrl $SiteUrl
     }
 }
 
 function Invoke-SiteScan([string]$SiteUrl) {
-    $conn    = Connect-Site $SiteUrl
+    $conn    = Get-HostConnection $SiteUrl
     $origin  = ([uri]$SiteUrl).GetLeftPart([UriPartial]::Authority)
     $results = [System.Collections.Generic.List[object]]::new()
     $isRootWeb = $true
 
-    foreach ($webUrl in (Get-WebUrlsRecursive -WebUrl $SiteUrl -Connection $conn)) {
+    foreach ($webUrl in (Get-WebUrlsRecursive -WebUrl $SiteUrl -Connection $conn -SiteUrl $SiteUrl)) {
         $webApi = "$webUrl/_api/web"
         try {
             # --- web (root web is always "unique" by definition, so only report subwebs)
@@ -285,7 +306,7 @@ if ($SiteUrls) {
 }
 else {
     Write-Host "Enumerating sites in $SharePointTenant..." -ForegroundColor Cyan
-    $adminConn = Connect-Site "https://$SharePointTenant-admin.sharepoint.com"
+    $adminConn = Get-HostConnection "https://$SharePointTenant-admin.sharepoint.com"
     $skipTemplates = '^(REDIRECTSITE|SRCHCEN|SPSMSITEHOST|APPCATALOG|POINTPUBLISHINGHUB|POINTPUBLISHINGTOPIC|EDISC)#'
     $sites = Get-PnPTenantSite -Connection $adminConn -IncludeOneDriveSites:$IncludeOneDrive |
         Where-Object { $_.Template -notmatch $skipTemplates -and $_.LockState -ne 'NoAccess' } |
