@@ -16,32 +16,36 @@
       sharing links, Everyone / Everyone-except-external-users, and guest accounts.
       This costs one extra call per unique object.
 
-    AUTH: App-only with certificate. Since Sept 2024 PnP requires your own Entra app.
-    Create one (needs Global Admin / App Admin consent in the client tenant):
+    AUTH: Interactive (delegated) sign-in. You sign in once in the browser; MSAL caches the
+    token, so each later site connection is silent (expect one extra prompt for the admin host
+    and one for the -my OneDrive host).
 
-        Register-PnPEntraIDApp -ApplicationName "CL-UniquePermScan" `
-            -Tenant contoso.onmicrosoft.com -Store CurrentUser `
-            -SharePointApplicationPermissions "Sites.FullControl.All" -Interactive
+    PnP still needs its own Entra app (the shared PnP Management Shell app was retired in
+    Sept 2024). Create one with DELEGATED permissions (admin consent needed once):
 
-    Sites.FullControl.All is needed because reading role assignments requires the
-    EnumeratePermissions right, which Sites.Read.All does not grant. The script itself
-    only issues GET requests.
+        Register-PnPEntraIDAppForInteractiveLogin -ApplicationName "CL-UniquePermScan" `
+            -Tenant contoso.onmicrosoft.com -SharePointDelegatePermissions "AllSites.FullControl" -Interactive
+
+    IMPORTANT - delegated = YOUR rights, not the app's:
+      * Tenant site enumeration needs the SharePoint Administrator role.
+      * Being SharePoint Admin does NOT give access to site content. Any site where your
+        account is not Site Collection Admin (or owner) fails with 401/403. Those sites are
+        logged in Errors.csv as NO ACCESS and are NOT checkpointed, so a re-run with the same
+        -OutputFolder retries only them after access is sorted.
+      * Reading role assignments needs EnumeratePermissions (owner / SCA level) on the object.
 
 .EXAMPLE
     # Fast first pass: webs + lists/libraries only
-    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -TenantId contoso.onmicrosoft.com `
-        -ClientId <appId> -CertificateThumbprint <thumb> -SkipItems
+    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -ClientId <appId> -SkipItems
 
 .EXAMPLE
     # Full scan with who-has-access, OneDrive included, resumable
-    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -TenantId contoso.onmicrosoft.com `
-        -ClientId <appId> -CertificateThumbprint <thumb> -IncludeOneDrive -IncludePermissionDetails `
-        -OutputFolder C:\Reports\Contoso_UniquePerms
+    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -ClientId <appId> `
+        -IncludeOneDrive -IncludePermissionDetails -OutputFolder C:\Reports\Contoso_UniquePerms
 
 .EXAMPLE
     # Test on two sites first
-    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -TenantId contoso.onmicrosoft.com `
-        -ClientId <appId> -CertificatePath .\scan.pfx -CertificatePassword (Read-Host -AsSecureString) `
+    .\Get-SPOUniquePermissions.ps1 -SharePointTenant contoso -ClientId <appId> `
         -SiteUrls https://contoso.sharepoint.com/sites/HR,https://contoso.sharepoint.com/sites/Finance `
         -IncludePermissionDetails
 #>
@@ -49,14 +53,10 @@
 param(
     # Prefix of <prefix>.sharepoint.com
     [Parameter(Mandatory)] [string] $SharePointTenant,
-    # contoso.onmicrosoft.com or tenant GUID
-    [Parameter(Mandatory)] [string] $TenantId,
+    # Entra app (client) ID registered for interactive login
     [Parameter(Mandatory)] [string] $ClientId,
-
-    # Use ONE of: thumbprint (Windows cert store) or PFX path
-    [string] $CertificateThumbprint,
-    [string] $CertificatePath,
-    [securestring] $CertificatePassword,
+    # Optional: contoso.onmicrosoft.com or tenant GUID (useful if your account is a guest/GDAP in the tenant)
+    [string] $TenantId,
 
     [string] $OutputFolder = (Join-Path (Get-Location) ("UniquePerms_{0}_{1:yyyyMMdd_HHmm}" -f $SharePointTenant, (Get-Date))),
 
@@ -77,10 +77,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-
-if (-not $CertificateThumbprint -and -not $CertificatePath) {
-    throw "Provide -CertificateThumbprint or -CertificatePath."
-}
 
 # ---------------------------------------------------------------- output / checkpoint
 New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
@@ -108,12 +104,9 @@ function Write-ErrorRecord([string]$SiteUrl, [string]$Target, [string]$Message) 
 
 # ---------------------------------------------------------------- connection
 function Connect-Site([string]$Url) {
-    $p = @{ Url = $Url; ClientId = $ClientId; Tenant = $TenantId; ReturnConnection = $true }
-    if ($CertificateThumbprint) { $p.Thumbprint = $CertificateThumbprint }
-    else {
-        $p.CertificatePath = $CertificatePath
-        if ($CertificatePassword) { $p.CertificatePassword = $CertificatePassword }
-    }
+    # Interactive: first call opens the browser; later calls reuse the cached token silently
+    $p = @{ Url = $Url; ClientId = $ClientId; Interactive = $true; ReturnConnection = $true }
+    if ($TenantId) { $p.Tenant = $TenantId }
     Connect-PnPOnline @p
 }
 
@@ -318,7 +311,9 @@ foreach ($site in $todo) {
         Write-Log "$($site.Url): $($found.Count) objects with unique permissions"
     }
     catch {
-        Write-ErrorRecord -SiteUrl $site.Url -Target 'site' -Message $_.Exception.Message
+        $msg = $_.Exception.Message
+        $target = if ($msg -match '401|403|Unauthorized|Forbidden|Access denied') { 'site - NO ACCESS (not Site Collection Admin?)' } else { 'site' }
+        Write-ErrorRecord -SiteUrl $site.Url -Target $target -Message $msg
     }
 }
 Write-Progress -Activity 'Scanning for unique permissions' -Completed
